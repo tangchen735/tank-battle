@@ -248,7 +248,7 @@
     <!-- 开始覆盖层 -->
     <div class="overlay active" id="overlay-start">
       <h1 style="color:#ffd54f">🎮 坦克大战</h1>
-      <div class="subtitle">双人对战 | 最后一击定胜负</div>
+      <div class="subtitle">双人对战 + AI 敌人 | 30击杀获胜</div>
       <button class="btn btn-start" onclick="startGame()">⚡ 开始战斗</button>
     </div>
 
@@ -274,6 +274,11 @@
       <span>移动</span>
       <span class="key" style="margin-left:6px">Enter</span>
       <span>射击</span>
+    </div>
+    <div class="key-group">
+      <span style="color:#e040fb">🟣 AI 敌人:</span>
+      <span id="npc-count" style="font-weight:bold;color:#e040fb;font-size:16px">0</span>
+      <span style="color:#999">存活</span>
     </div>
   </div>
 </div>
@@ -468,10 +473,16 @@ class Tank {
     this.height = TILE - 4;
     this.speed = 2.5;
     this.baseSpeed = 2.5;
-    this.angle = id === 1 ? 0 : Math.PI; // 面对面
+    this.angle = id === 1 ? 0 : id === 2 ? Math.PI : 0; // 玩家面对面，NPC默认向右
     this.color = color;
     this.barrelColor = barrelColor;
-    this.controls = controls; // { up, down, left, right, shoot }
+    this.controls = controls; // { up, down, left, right, shoot }, null = NPC
+    this.isNPC = false;
+    // NPC AI 状态
+    this.aiPatrolDir = null;   // { dx, dy }
+    this.aiPatrolTimer = 0;
+    this.aiThinkTimer = 0;
+    this.aiTargetId = null;
     this.alive = true;
     this.hp = 100;
     this.maxHp = 100;
@@ -509,25 +520,36 @@ class Tank {
     let newX = this.x;
     let newY = this.y;
 
-    if (keys[this.controls.up]) {
-      newY -= this.speed;
-      this.angle = -Math.PI / 2;
-      moving = true;
-    }
-    if (keys[this.controls.down]) {
-      newY += this.speed;
-      this.angle = Math.PI / 2;
-      moving = true;
-    }
-    if (keys[this.controls.left]) {
-      newX -= this.speed;
-      this.angle = Math.PI;
-      moving = true;
-    }
-    if (keys[this.controls.right]) {
-      newX += this.speed;
-      this.angle = 0;
-      moving = true;
+    if (this.isNPC) {
+      // --- AI 控制 ---
+      const aiResult = this.aiUpdate();
+      if (aiResult) {
+        newX = aiResult.newX;
+        newY = aiResult.newY;
+        moving = aiResult.moving;
+      }
+    } else {
+      // --- 玩家输入 ---
+      if (keys[this.controls.up]) {
+        newY -= this.speed;
+        this.angle = -Math.PI / 2;
+        moving = true;
+      }
+      if (keys[this.controls.down]) {
+        newY += this.speed;
+        this.angle = Math.PI / 2;
+        moving = true;
+      }
+      if (keys[this.controls.left]) {
+        newX -= this.speed;
+        this.angle = Math.PI;
+        moving = true;
+      }
+      if (keys[this.controls.right]) {
+        newX += this.speed;
+        this.angle = 0;
+        moving = true;
+      }
     }
 
     // 履带动画
@@ -567,10 +589,12 @@ class Tank {
       }
     }
 
-    // 射击
-    if (keys[this.controls.shoot] && this.shootCooldown <= 0) {
-      this.shoot();
-      this.shootCooldown = this.shootDelay;
+    // 射击（玩家手动 / NPC 在 aiUpdate 中自动）
+    if (!this.isNPC) {
+      if (keys[this.controls.shoot] && this.shootCooldown <= 0) {
+        this.shoot();
+        this.shootCooldown = this.shootDelay;
+      }
     }
   }
 
@@ -600,7 +624,7 @@ class Tank {
     sfxShoot();
   }
 
-  takeDamage(dmg) {
+  takeDamage(dmg, killerId) {
     if (!this.alive) return;
     if (this.invincible > 0) return;
     if (this.shieldActive) {
@@ -616,9 +640,11 @@ class Tank {
       this.respawnTimer = 120; // 2秒重生
       sfxExplode();
       spawnParticles(this.x, this.y, '#ffd54f', 30);
-      // 击杀者加分
-      const killer = tanks.find(t => t.id !== this.id && t.alive);
-      if (killer) killer.score++;
+      // 击杀者加分（通过子弹ownerId精确认定）
+      if (killerId !== undefined) {
+        const killer = tanks.find(t => t.id === killerId);
+        if (killer) killer.score++;
+      }
     } else {
       sfxHit();
     }
@@ -747,6 +773,144 @@ class Tank {
     this.speed = this.baseSpeed;
     this.shootDelay = this.baseShootDelay;
     this.score = 0;
+    // 重置 AI 状态
+    this.aiPatrolDir = null;
+    this.aiPatrolTimer = 0;
+    this.aiThinkTimer = 0;
+    this.aiTargetId = null;
+  }
+
+  // ─── NPC AI ──────────────────────────────
+  aiFindTarget() {
+    let nearest = null;
+    let nearestDist = 300; // 索敌范围 10 格
+    for (const t of tanks) {
+      if (!t.alive || t.isNPC || t.id === this.id) continue;
+      const dx = t.x - this.x;
+      const dy = t.y - this.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = t;
+      }
+    }
+    return nearest;
+  }
+
+  aiMove(dx, dy) {
+    // 根据移动方向设置角度和位置
+    let moving = false;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      if (dx > 0) { this.angle = 0; moving = true; }
+      else if (dx < 0) { this.angle = Math.PI; moving = true; }
+    } else {
+      if (dy > 0) { this.angle = Math.PI / 2; moving = true; }
+      else if (dy < 0) { this.angle = -Math.PI / 2; moving = true; }
+    }
+    const newX = this.x + dx * this.speed;
+    const newY = this.y + dy * this.speed;
+    return { newX, newY, moving };
+  }
+
+  aiUpdate() {
+    // 限流决策
+    this.aiThinkTimer--;
+    if (this.aiThinkTimer <= 0) {
+      this.aiThinkTimer = 10 + Math.floor(Math.random() * 10); // 10-20帧重新评估
+      const target = this.aiFindTarget();
+      if (target) {
+        this.aiTargetId = target.id;
+        this.aiPatrolTimer = 0;
+      } else {
+        this.aiTargetId = null;
+      }
+    }
+
+    let moveResult = null;
+    const target = this.aiTargetId !== null ? tanks.find(t => t.id === this.aiTargetId) : null;
+
+    if (target && target.alive) {
+      // ── 追击模式 ──
+      const dx = target.x - this.x;
+      const dy = target.y - this.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+
+      const roll = Math.random();
+      if (roll < 0.65) {
+        // 沿主轴接近
+        if (Math.abs(dx) > Math.abs(dy)) {
+          moveResult = this.aiMove(Math.sign(dx), 0);
+        } else {
+          moveResult = this.aiMove(0, Math.sign(dy));
+        }
+      } else if (roll < 0.85) {
+        // 横向移动
+        moveResult = this.aiMove(Math.sign(dy), 0);
+      } else {
+        // 原地 → 面向目标
+        if (Math.abs(dx) > Math.abs(dy)) {
+          this.angle = dx > 0 ? 0 : Math.PI;
+        } else {
+          this.angle = dy > 0 ? Math.PI / 2 : -Math.PI / 2;
+        }
+        moveResult = { newX: this.x, newY: this.y, moving: false };
+      }
+
+      // 追击时射击：炮管对准目标且冷却就绪
+      const desiredAngle = Math.atan2(dy, dx);
+      let angleDiff = desiredAngle - this.angle;
+      // 标准化到 [-PI, PI]
+      while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
+      while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+      if (Math.abs(angleDiff) < 0.4 && this.shootCooldown <= 0 && dist < 350) {
+        this.shoot();
+        this.shootCooldown = this.shootDelay;
+      }
+    } else {
+      // ── 巡逻模式 ──
+      if (this.aiPatrolTimer <= 0 || !this.aiPatrolDir) {
+        this.aiPatrolTimer = 40 + Math.floor(Math.random() * 120);
+        const dirs = [
+          { dx: 0, dy: -1 },  // 上
+          { dx: 0, dy: 1 },   // 下
+          { dx: -1, dy: 0 },  // 左
+          { dx: 1, dy: 0 },   // 右
+        ];
+        this.aiPatrolDir = dirs[Math.floor(Math.random() * dirs.length)];
+      }
+      this.aiPatrolTimer--;
+      moveResult = this.aiMove(this.aiPatrolDir.dx, this.aiPatrolDir.dy);
+
+      // 巡逻时偶尔射击
+      if (this.shootCooldown <= 0 && Math.random() < 0.02) {
+        this.shoot();
+        this.shootCooldown = this.shootDelay;
+      }
+    }
+
+    // ── 避墙 ──
+    // 检测前方是否有墙
+    const lookAhead = 45;
+    const ax = this.x + Math.cos(this.angle) * lookAhead;
+    const ay = this.y + Math.sin(this.angle) * lookAhead;
+    if (pointInWall(ax, ay)) {
+      // 随机左转或右转 90°
+      const turn = Math.random() < 0.5 ? -Math.PI / 2 : Math.PI / 2;
+      this.angle += turn;
+      // 标准化角度
+      while (this.angle > Math.PI) this.angle -= Math.PI * 2;
+      while (this.angle < -Math.PI) this.angle += Math.PI * 2;
+      // 重新计算移动
+      let newDx = 0, newDy = 0;
+      if (Math.abs(this.angle) < 0.1) newDx = 1;
+      else if (Math.abs(this.angle - Math.PI) < 0.1 || Math.abs(this.angle + Math.PI) < 0.1) newDx = -1;
+      else if (this.angle > 0) newDy = 1;
+      else newDy = -1;
+      moveResult = this.aiMove(newDx, newDy);
+      this.aiPatrolTimer = 20; // 保持新方向
+    }
+
+    return moveResult;
   }
 }
 
@@ -802,7 +966,7 @@ class Bullet {
       const dy = this.y - tank.y;
       const dist = Math.sqrt(dx * dx + dy * dy);
       if (dist < tank.width / 2 + this.radius) {
-        tank.takeDamage(34); // 3枪击杀
+        tank.takeDamage(34, this.ownerId); // 3枪击杀
         this.alive = false;
       }
     }
@@ -856,15 +1020,109 @@ const PLAYER_CONFIG = [
   }
 ];
 
+// ─── NPC 配置 ───────────────────────────────
+const NPC_CONFIG = {
+  initialCount: 3,
+  color: '#e040fb',
+  barrelColor: '#6a1b9a',
+  speed: 1.5,
+  shootDelay: 60,
+  maxNPCs: 8,
+  waveInterval: 1200,     // 20秒一波
+  waveCount: 1,           // 每波增加数量
+};
+
+// 波次状态
+let waveNumber = 0;
+let waveTimer = 0;
+let waveAnnounceTimer = 0;
+
+// ─── NPC 生成辅助函数 ───────────────────────
+function findNPCSpawn() {
+  const candidates = [];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      if (map[r][c] !== 0) continue;
+      const cx = c * TILE + TILE / 2;
+      const cy = r * TILE + TILE / 2;
+      // 远离玩家坦克
+      let nearPlayer = false;
+      for (const t of tanks) {
+        if (!t.isNPC && t.alive) {
+          const dx = t.x - cx;
+          const dy = t.y - cy;
+          if (Math.sqrt(dx * dx + dy * dy) < TILE * 5) { nearPlayer = true; break; }
+        }
+      }
+      if (nearPlayer) continue;
+      // 远离其他 NPC
+      let nearNPC = false;
+      for (const t of tanks) {
+        if (t.isNPC && t.alive) {
+          const dx = t.x - cx;
+          const dy = t.y - cy;
+          if (Math.sqrt(dx * dx + dy * dy) < TILE * 3) { nearNPC = true; break; }
+        }
+      }
+      if (nearNPC) continue;
+      candidates.push({ x: cx, y: cy });
+    }
+  }
+  if (candidates.length === 0) {
+    // 放宽条件
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if (map[r][c] !== 0) continue;
+        const cx = c * TILE + TILE / 2;
+        const cy = r * TILE + TILE / 2;
+        let nearPlayer = false;
+        for (const t of tanks) {
+          if (!t.isNPC && t.alive) {
+            const dx = t.x - cx;
+            const dy = t.y - cy;
+            if (Math.sqrt(dx * dx + dy * dy) < TILE * 2) { nearPlayer = true; break; }
+          }
+        }
+        if (!nearPlayer) candidates.push({ x: cx, y: cy });
+      }
+    }
+  }
+  if (candidates.length === 0) return { x: W / 2, y: H / 2 };
+  return candidates[Math.floor(Math.random() * candidates.length)];
+}
+
+function createNPCTank(id, x, y) {
+  const tank = new Tank(id, x, y, NPC_CONFIG.color, NPC_CONFIG.barrelColor, null);
+  tank.isNPC = true;
+  tank.speed = NPC_CONFIG.speed;
+  tank.baseSpeed = NPC_CONFIG.speed;
+  tank.shootDelay = NPC_CONFIG.shootDelay;
+  tank.baseShootDelay = NPC_CONFIG.shootDelay;
+  tank.angle = Math.floor(Math.random() * 4) * (Math.PI / 2); // 随机四个方向
+  return tank;
+}
+
 function initGame() {
-  tanks = PLAYER_CONFIG.map(cfg => new Tank(cfg.id, cfg.x, cfg.y, cfg.angle, cfg.color, cfg.barrelColor, cfg.controls));
+  resetMap(); // 必须在 findNPCSpawn 之前初始化地图
+  tanks = PLAYER_CONFIG.map(cfg => new Tank(cfg.id, cfg.x, cfg.y, cfg.color, cfg.barrelColor, cfg.controls));
+  // 生成 NPC
+  let npcId = 3;
+  for (let i = 0; i < NPC_CONFIG.initialCount; i++) {
+    const spawn = findNPCSpawn();
+    if (spawn) {
+      tanks.push(createNPCTank(npcId, spawn.x, spawn.y));
+      npcId++;
+    }
+  }
   bullets = [];
   particles = [];
   powerups = [];
   powerupSpawnTimer = 0;
+  waveNumber = 0;
+  waveTimer = 0;
+  waveAnnounceTimer = 0;
   gameOver = false;
   winner = null;
-  resetMap();
   updateUI();
 }
 
@@ -902,8 +1160,11 @@ function endGame(winnerId) {
 
 function updateUI() {
   for (const tank of tanks) {
-    document.getElementById(`hp${tank.id}`).style.width = `${tank.hp}%`;
-    document.getElementById(`score${tank.id}`).textContent = tank.score;
+    if (tank.isNPC) continue; // NPC 无 UI
+    const hpEl = document.getElementById(`hp${tank.id}`);
+    const scoreEl = document.getElementById(`score${tank.id}`);
+    if (hpEl) hpEl.style.width = `${tank.hp}%`;
+    if (scoreEl) scoreEl.textContent = tank.score;
   }
 }
 
@@ -924,34 +1185,46 @@ function update() {
     tank.update();
     // 重生
     if (!tank.alive && tank.respawnTimer <= 0) {
-      const cfg = PLAYER_CONFIG.find(c => c.id === tank.id);
-      // 检查重生点是否被占据
-      const other = tanks.find(t => t.id !== tank.id && t.alive);
-      let spawnX = cfg.x;
-      let spawnY = cfg.y;
-      if (other) {
-        const dx = spawnX - other.x;
-        const dy = spawnY - other.y;
-        if (Math.sqrt(dx*dx + dy*dy) < TILE * 2) {
-          // 尝试其他位置
-          const altSpawns = [
-            { x: TILE * 4 + TILE/2, y: TILE * 2 + TILE/2 },
-            { x: W - TILE * 4 - TILE/2, y: H - TILE * 2 - TILE/2 },
-            { x: TILE * 2 + TILE/2, y: H - TILE * 2 - TILE/2 },
-            { x: W - TILE * 2 - TILE/2, y: TILE * 2 + TILE/2 },
-          ];
-          for (const alt of altSpawns) {
-            const adx = alt.x - other.x;
-            const ady = alt.y - other.y;
-            if (Math.sqrt(adx*adx + ady*ady) > TILE * 2 && !pointInWall(alt.x, alt.y)) {
-              spawnX = alt.x;
-              spawnY = alt.y;
-              break;
+      if (tank.isNPC) {
+        // NPC 随机位置重生
+        const spawn = findNPCSpawn();
+        if (spawn) {
+          const randAngle = Math.floor(Math.random() * 4) * (Math.PI / 2);
+          tank.reset(spawn.x, spawn.y, randAngle);
+        } else {
+          tank.respawnTimer = 60; // 1秒后重试
+        }
+      } else {
+        // 玩家固定重生点
+        const cfg = PLAYER_CONFIG.find(c => c.id === tank.id);
+        // 检查重生点是否被占据
+        const other = tanks.find(t => t.id !== tank.id && t.alive);
+        let spawnX = cfg.x;
+        let spawnY = cfg.y;
+        if (other) {
+          const dx = spawnX - other.x;
+          const dy = spawnY - other.y;
+          if (Math.sqrt(dx*dx + dy*dy) < TILE * 2) {
+            // 尝试其他位置
+            const altSpawns = [
+              { x: TILE * 4 + TILE/2, y: TILE * 2 + TILE/2 },
+              { x: W - TILE * 4 - TILE/2, y: H - TILE * 2 - TILE/2 },
+              { x: TILE * 2 + TILE/2, y: H - TILE * 2 - TILE/2 },
+              { x: W - TILE * 2 - TILE/2, y: TILE * 2 + TILE/2 },
+            ];
+            for (const alt of altSpawns) {
+              const adx = alt.x - other.x;
+              const ady = alt.y - other.y;
+              if (Math.sqrt(adx*adx + ady*ady) > TILE * 2 && !pointInWall(alt.x, alt.y)) {
+                spawnX = alt.x;
+                spawnY = alt.y;
+                break;
+              }
             }
           }
         }
+        tank.reset(spawnX, spawnY, cfg.angle);
       }
-      tank.reset(spawnX, spawnY, cfg.angle);
     }
   }
 
@@ -989,24 +1262,38 @@ function update() {
     }
   }
 
-  // 检查游戏结束
-  const aliveTanks = tanks.filter(t => t.alive);
-  if (aliveTanks.length === 0) {
-    endGame(0); // 平局
-  } else if (aliveTanks.length === 1 && tanks.every(t => t.respawnTimer <= 0 || t.alive)) {
-    // 简单判断：如果一方分数领先很多
-    // 这里改为无限复活制，不自动结束
+  // ── NPC 波次系统 ──
+  waveTimer++;
+  if (waveTimer >= NPC_CONFIG.waveInterval) {
+    waveTimer = 0;
+    waveNumber++;
+    const aliveNPCs = tanks.filter(t => t.isNPC && t.alive).length;
+    const totalNPCs = tanks.filter(t => t.isNPC).length;
+    const toSpawn = Math.min(NPC_CONFIG.waveCount, NPC_CONFIG.maxNPCs - totalNPCs);
+    for (let i = 0; i < toSpawn; i++) {
+      const spawn = findNPCSpawn();
+      if (spawn) {
+        const newId = Math.max(...tanks.map(t => t.id), 2) + 1;
+        tanks.push(createNPCTank(newId, spawn.x, spawn.y));
+      }
+    }
+    waveAnnounceTimer = 120; // 2秒波次提示
   }
+  if (waveAnnounceTimer > 0) waveAnnounceTimer--;
 
-  // 30击杀获胜
+  // 检查游戏结束（仅玩家触发）
   for (const tank of tanks) {
-    if (tank.score >= 30) {
+    if (!tank.isNPC && tank.score >= 30) {
       endGame(tank.id);
       break;
     }
   }
 
   updateUI();
+  // 更新 NPC 计数显示
+  const npcAlive = tanks.filter(t => t.isNPC && t.alive).length;
+  const npcEl = document.getElementById('npc-count');
+  if (npcEl) npcEl.textContent = npcAlive;
 }
 
 function applyPowerup(tank, type) {
@@ -1164,6 +1451,33 @@ function render() {
       ctx.fillText(buffs.join(' '), tank.x, tank.y - tank.height / 2 - 10);
       ctx.restore();
     }
+  }
+
+  // ── HUD: NPC 存活数和波次 ──
+  const npcAlive = tanks.filter(t => t.isNPC && t.alive).length;
+  const npcTotal = tanks.filter(t => t.isNPC).length;
+
+  // 右上角 NPC 计数
+  ctx.save();
+  ctx.fillStyle = '#e040fb';
+  ctx.font = 'bold 14px "Microsoft YaHei"';
+  ctx.textAlign = 'right';
+  ctx.fillText(`🟣 AI × ${npcAlive}`, W - 12, 24);
+  ctx.restore();
+
+  // 波次公告
+  if (waveAnnounceTimer > 0 && waveAnnounceTimer < 110) {
+    const alpha = waveAnnounceTimer > 90 ? (waveAnnounceTimer - 90) / 20
+                : waveAnnounceTimer < 20 ? waveAnnounceTimer / 20 : 1;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#ffd54f';
+    ctx.font = 'bold 28px "Microsoft YaHei"';
+    ctx.textAlign = 'center';
+    ctx.shadowColor = '#ffd54f';
+    ctx.shadowBlur = 20;
+    ctx.fillText(`⚔️ 第 ${waveNumber} 波 ⚔️`, W / 2, H / 2 - 40);
+    ctx.restore();
   }
 }
 
